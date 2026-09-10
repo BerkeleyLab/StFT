@@ -16,3 +16,4 @@ wandb/
 data/
 original-code/
 pytest-of*/
+notebooks/

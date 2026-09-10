@@ -203,6 +203,7 @@ class Trainer:
         print(f"Saved launch metadata to {launch_path}", flush=True)
 
     def run(self):
+        # print(f"running with batch size {self.batchsize} and dim {self.dim}", flush=True)
         try:
             self.setup()
             if self.is_main:
