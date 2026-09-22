@@ -23,6 +23,7 @@ from stft.distributed import (
 )
 from stft.launch_metadata import write_launch_metadata
 from stft.timing_utils import Timer
+from stft.profiling import TrainingProfiler
 from stft.legacy import LegacyStFTAdapter, build_legacy_hierarrm
 
 class LpLoss(object):
@@ -104,10 +105,14 @@ class Trainer:
         self._stopped = False
         self._wandb_run = None
         self.wandb_run_id = None
+        self.profiler = TrainingProfiler(config.get("profiling"))
 
     def setup(self):
         self.device, self.local_rank, self.rank, self.world_size = setup_distributed()
         self.distributed = distributed_is_enabled()
+        self.profiler = TrainingProfiler(
+            self.config.get("profiling"), device=self.device, rank=self.rank
+        )
         log_distributed_preflight(self.device, self.local_rank, self.rank, self.world_size)
         self.is_main = self.rank == 0
         self._seed_everything()
@@ -267,6 +272,7 @@ class Trainer:
             )
             self.train_time += max_elapsed / (60 * 60)
         finally:
+            self.profiler.close()
             if self._wandb_run is not None:
                 wandb.finish()
             cleanup_distributed()
@@ -416,13 +422,22 @@ class Trainer:
         self._epoch_l2 = torch.zeros((), dtype=torch.float32, device=self.device)
         self._epoch_num_examples = 0
         with self.timer.measure("train_time"):
-            for batch in self.train_loader:
-                if self.use_snapshots:
-                    self.train_snapshot_batch(batch)
-                else:
-                    x, y = batch
-                    self.train_batch(x, y)
-                if self._sync_stop_requested():
+            iterator = iter(self.train_loader)
+            # The loader has a known length: do not open a spurious capture
+            # window around a terminal next() / StopIteration.
+            for _ in range(len(self.train_loader)):
+                with self.profiler.batch():
+                    with self.profiler.range("train/dataloader_next"):
+                        batch = next(iterator)
+                    if self.use_snapshots:
+                        self.train_snapshot_batch(batch)
+                    else:
+                        x, y = batch
+                        self.train_batch(x, y)
+                    with self.profiler.range("train/stop_check"):
+                        stop_requested = self._sync_stop_requested()
+                if stop_requested:
+                    self.profiler.close()
                     break
         timing_metrics = {
             name: reduce_max(
@@ -468,12 +483,18 @@ class Trainer:
         return model_metrics, comp_metrics
 
     def train_batch(self, x, y):
-        x = x.to(self.device)
-        y = y.to(self.device)
+        with self.profiler.range("train/step"):
+            if x.device != self.device or y.device != self.device:
+                with self.profiler.range("train/cpu_to_gpu"):
+                    x = x.to(self.device)
+                    y = y.to(self.device)
+            self._train_step(x, y)
+
+    def _train_step(self, x, y):
         B = x.shape[0]
-        with self.timer.measure("forward", cuda=True):
+        with self.profiler.range("train/forward"), self.timer.measure("forward", cuda=True):
             preds = self.model(x, self.grid)
-        with self.timer.measure("loss", cuda=True):
+        with self.profiler.range("train/loss"), self.timer.measure("loss", cuda=True):
             sum_residues = torch.zeros_like(
                 preds[0].reshape(B * self.num_in_states, -1),
                 dtype=torch.float32,
@@ -489,28 +510,32 @@ class Trainer:
                 sum_residues,
                 y.reshape(B * self.num_in_states, -1),
             )
-        self.optimizer.zero_grad()
-        with self.timer.measure("backward", cuda=True):
+        with self.profiler.range("train/zero_grad"):
+            self.optimizer.zero_grad()
+        with self.profiler.range("train/backward"), self.timer.measure("backward", cuda=True):
             # DDP averages gradients across ranks.  Normalizing the local sum
             # makes that average equal to the global mean, independent of the
             # local batch size or world size.
             (loss / (B * self.num_in_states)).backward()
-        clip_grad_norm_(unwrap_model(self.model).parameters(), max_norm=10.0)
-        with self.timer.measure("optimizer_step", cuda=True):
+        with self.profiler.range("train/grad_clip"):
+            clip_grad_norm_(unwrap_model(self.model).parameters(), max_norm=10.0)
+        with self.profiler.range("train/optimizer_step"), self.timer.measure("optimizer_step", cuda=True):
             self.optimizer.step()
             self.num_optimizer_steps += 1
         self._epoch_l2 += loss.detach()
         self._epoch_num_examples += B * self.num_in_states
 
     def train_snapshot_batch(self, snapshot):
-        with self.timer.measure("snapshot_to_gpu", cuda=True):
+        with self.profiler.range("train/cpu_to_gpu"), self.timer.measure("snapshot_to_gpu", cuda=True):
             snapshot = snapshot.to(self.device) 
         L = snapshot.shape[1]
         for i in range(L - self.cond_time):
             x = snapshot[:, i : i + self.cond_time]
             y = snapshot[:, i + self.cond_time]
             self.train_batch(x, y)
-            if self._sync_stop_requested():
+            with self.profiler.range("train/stop_check"):
+                stop_requested = self._sync_stop_requested()
+            if stop_requested:
                 break
 
     def evaluate(self, loader):

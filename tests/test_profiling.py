@@ -1,0 +1,170 @@
+from contextlib import contextmanager
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from stft.config import validate_resume_config
+from stft.profiling import TrainingProfiler
+
+
+@pytest.fixture
+def events(monkeypatch):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: calls.append("sync"))
+    monkeypatch.setattr(torch.cuda.profiler, "start", lambda: calls.append("start"))
+    monkeypatch.setattr(torch.cuda.profiler, "stop", lambda: calls.append("stop"))
+
+    @contextmanager
+    def nvtx_range(name):
+        calls.append(("enter", name))
+        try:
+            yield
+        finally:
+            calls.append(("exit", name))
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range", nvtx_range)
+    return calls
+
+
+def profiler(**kwargs):
+    return TrainingProfiler(
+        {"enabled": True, "warmup_batches": 1, "capture_batches": 2, **kwargs},
+        device=torch.device("cuda:0"),
+    )
+
+
+@pytest.mark.parametrize("enabled,device,rank", [
+    (False, "cuda:0", 0), (True, "cuda:0", 1), (True, "cuda:1", 4), (True, "cpu", 0),
+])
+def test_inactive_never_calls_cuda(events, enabled, device, rank):
+    p = TrainingProfiler(
+        {"enabled": enabled, "warmup_batches": 0}, device=torch.device(device), rank=rank
+    )
+    with p.batch(), p.range("train/forward"):
+        pass
+    p.close()
+    assert events == []
+
+
+def test_exact_window_and_continued_training(events):
+    p = profiler()
+    for i in range(5):
+        with p.batch():
+            events.append(("fetch", i))
+    assert events.index("start") < events.index(("fetch", 1))
+    assert events.index(("fetch", 2)) < events.index("stop") < events.index(("fetch", 3))
+    assert events.count("start") == events.count("stop") == 1
+    assert events.count("sync") == 2
+    assert events.count(("enter", "train/batch")) == 2
+    assert p.batches == 5
+
+
+def test_exception_balances_ranges_and_stops(events):
+    p = profiler(warmup_batches=0)
+    with pytest.raises(RuntimeError, match="failure"):
+        with p.batch(), p.range("train/forward"):
+            raise RuntimeError("failure")
+    p.close()
+    assert events[-4:] == [
+        ("exit", "train/forward"), ("exit", "train/batch"), "sync", "stop"
+    ]
+    assert events.count("stop") == 1
+
+
+def test_early_close_and_new_process_counter(events):
+    p = profiler(warmup_batches=0, capture_batches=10)
+    with p.batch():
+        pass
+    p.close()
+    with p.batch():
+        pass
+    assert events.count("start") == events.count("stop") == 1
+    assert profiler().batches == 0
+    validate_resume_config({}, {"profiling": {"enabled": True}})
+
+
+@pytest.mark.parametrize("config", [
+    {"warmup_batches": -1}, {"capture_batches": 0}, {"capture_batches": 1.5},
+    {"warmup_batches": True}, {"enabled": "false"},
+])
+def test_invalid_config(config):
+    with pytest.raises(ValueError, match="profiling"):
+        TrainingProfiler(config)
+
+
+def test_regular_batch_transfer_is_inside_capture(events):
+    from trainer import Trainer
+
+    trainer = Trainer.__new__(Trainer)
+    trainer.device = torch.device("cuda:0")
+    trainer.profiler = profiler(warmup_batches=0, capture_batches=1)
+    trainer._train_step = Mock()
+    x, y = Mock(device=torch.device("cpu")), Mock(device=torch.device("cpu"))
+
+    def transfer(device):
+        assert events[-1] == ("enter", "train/cpu_to_gpu")
+        assert device == trainer.device
+        return Mock(device=device)
+
+    x.to.side_effect = y.to.side_effect = transfer
+    with trainer.profiler.batch():
+        trainer.train_batch(x, y)
+    x.to.assert_called_once_with(trainer.device)
+    y.to.assert_called_once_with(trainer.device)
+    trainer._train_step.assert_called_once()
+    assert events.count(("enter", "train/cpu_to_gpu")) == 1
+
+
+@pytest.mark.parametrize("snapshots,expected_steps", [(False, 1), (True, 3)])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_trainer_capture_and_snapshot_updates(events, snapshots, expected_steps, enabled):
+    from trainer import LpLoss, Trainer
+    from stft.timing_utils import Timer
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(0.5))
+
+        def forward(self, x, grid):
+            return [x[:, -1] * self.weight]
+
+    trainer = Trainer.__new__(Trainer)
+    trainer.device = torch.device("cpu")
+    trainer.profiler = profiler(enabled=enabled, warmup_batches=0, capture_batches=1)
+    trainer.train_sampler = Mock()
+    trainer.epoch = 0
+    trainer.num_levels = trainer.num_in_states = trainer.cond_time = 1
+    trainer.use_snapshots = snapshots
+    trainer.distributed = False
+    trainer.num_optimizer_steps = 100  # Resumed optimizer count must not delay capture.
+    trainer.model = TinyModel()
+    trainer.grid = None
+    trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.01)
+    trainer.myloss = LpLoss(size_average=False)
+    trainer.timer = Timer(trainer.device)
+    trainer._sync_stop_requested = lambda: False
+    snapshot = torch.ones(2, 4, 1, 2, 2)
+    batch = snapshot if snapshots else (snapshot[:, :1], snapshot[:, 1])
+
+    class Loader:
+        def __len__(self):
+            return 2
+
+        def __iter__(self):
+            for _ in range(2):
+                if enabled:
+                    assert ("enter", "train/dataloader_next") in events
+                yield batch
+
+    trainer.train_loader = Loader()
+    trainer.train_epoch()
+    assert trainer.num_optimizer_steps == 100 + 2 * expected_steps
+    assert events.count("start") == events.count("stop") == int(enabled)
+    for label in ("step", "forward", "loss", "zero_grad", "backward", "grad_clip", "optimizer_step"):
+        assert events.count(("enter", f"train/{label}")) == expected_steps * int(enabled)
+    assert events.count(("enter", "train/dataloader_next")) == int(enabled)
+    assert events.count(("enter", "train/cpu_to_gpu")) == int(snapshots and enabled)
+    # This constant-input relative-L2 problem has a gradient of -1 per update.
+    assert trainer.model.weight.item() == pytest.approx(0.5 + 0.01 * 2 * expected_steps)

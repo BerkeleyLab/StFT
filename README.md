@@ -1,6 +1,11 @@
 # StFT: Spatio-temporal-Fourier-Transformer-for-Long-term-Dynamics-Prediction
 
 
+## Profiling
+
+See [Nsight Systems profiling](docs/profiling.md) for optional training NVTX
+ranges, bounded capture windows, and single-rank DDP launch examples.
+
 ## Training StFT
 
 To train StFT on the plasma MHD dataset:
@@ -45,4 +50,3 @@ works, and perform publicly and display publicly, and to permit others to do so.
 
 Questions? Contact Zhe Bai (zhebai@lbl.gov)
 ****************************
-
