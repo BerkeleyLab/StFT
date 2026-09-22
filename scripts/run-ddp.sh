@@ -1,7 +1,7 @@
 #!/bin/bash
 
 #SBATCH -A m5031_g
-#SBATCH -J stft-legacy
+#SBATCH -J stft-ddp
 #SBATCH -C gpu
 #SBATCH -q regular
 #SBATCH -t 24:00:00

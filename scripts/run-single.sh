@@ -1,7 +1,7 @@
 #!/bin/bash
 
 #SBATCH -A m5031_g
-#SBATCH -J pytorch-gpu
+#SBATCH -J stft-single
 #SBATCH -C gpu
 #SBATCH -q shared
 #SBATCH -t 24:00:00
