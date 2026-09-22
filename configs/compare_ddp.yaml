@@ -19,6 +19,7 @@ num_heads: 1
 lr: 1.0e-4
 max_epochs: 100
 batchsize: 8
+seed: 42
 cond_time: 5
 lift_channel: 64
 act: gelu

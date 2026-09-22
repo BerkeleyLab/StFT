@@ -307,21 +307,18 @@ class Trainer:
                 mean=norm_mean,
                 std=norm_std,
             )
-        self.train_sampler = (
-            DistributedSampler(
-                train_dataset,
-                shuffle=True,
-                seed=self.seed if self.seed is not None else 0,
-                drop_last=True,
-            )
-            if self.distributed
-            else None
+        self.train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=self.world_size,
+            rank=self.rank,
+            shuffle=True,
+            seed=self.seed if self.seed is not None else 0,
+            drop_last=True,
         )
         self.train_loader = DataLoader(
             train_dataset,
             batch_size=self.batchsize,
             sampler=self.train_sampler,
-            shuffle=self.train_sampler is None,
             drop_last=True,
         )
         self.test_loader = DataLoader(
@@ -412,8 +409,7 @@ class Trainer:
         return value
 
     def train_epoch(self):
-        if self.train_sampler is not None:
-            self.train_sampler.set_epoch(self.epoch)
+        self.train_sampler.set_epoch(self.epoch)
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         self._epoch_l2_levels = torch.zeros(self.num_levels, dtype=torch.float32, device=self.device)
