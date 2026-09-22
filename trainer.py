@@ -434,8 +434,12 @@ class Trainer:
                     else:
                         x, y = batch
                         self.train_batch(x, y)
-                    with self.profiler.range("train/stop_check"):
-                        stop_requested = self._sync_stop_requested()
+                # Capture closes before the existing collective so every rank
+                # observes rank zero's request at the same batch boundary.
+                if self.profiler.stop_requested:
+                    self._stopped = True
+                with self.profiler.range("train/stop_check"):
+                    stop_requested = self._sync_stop_requested()
                 if stop_requested:
                     self.profiler.close()
                     break

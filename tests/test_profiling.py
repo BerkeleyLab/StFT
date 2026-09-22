@@ -39,12 +39,14 @@ def profiler(**kwargs):
 ])
 def test_inactive_never_calls_cuda(events, enabled, device, rank):
     p = TrainingProfiler(
-        {"enabled": enabled, "warmup_batches": 0}, device=torch.device(device), rank=rank
+        {"enabled": enabled, "warmup_batches": 0, "stop_after_capture": True},
+        device=torch.device(device), rank=rank
     )
     with p.batch(), p.range("train/forward"):
         pass
     p.close()
     assert events == []
+    assert not p.stop_requested
 
 
 def test_exact_window_and_continued_training(events):
@@ -61,7 +63,7 @@ def test_exact_window_and_continued_training(events):
 
 
 def test_exception_balances_ranges_and_stops(events):
-    p = profiler(warmup_batches=0)
+    p = profiler(warmup_batches=0, stop_after_capture=True)
     with pytest.raises(RuntimeError, match="failure"):
         with p.batch(), p.range("train/forward"):
             raise RuntimeError("failure")
@@ -70,10 +72,11 @@ def test_exception_balances_ranges_and_stops(events):
         ("exit", "train/forward"), ("exit", "train/batch"), "sync", "stop"
     ]
     assert events.count("stop") == 1
+    assert not p.stop_requested
 
 
 def test_early_close_and_new_process_counter(events):
-    p = profiler(warmup_batches=0, capture_batches=10)
+    p = profiler(warmup_batches=0, capture_batches=10, stop_after_capture=True)
     with p.batch():
         pass
     p.close()
@@ -81,16 +84,45 @@ def test_early_close_and_new_process_counter(events):
         pass
     assert events.count("start") == events.count("stop") == 1
     assert profiler().batches == 0
+    assert not p.stop_requested
     validate_resume_config({}, {"profiling": {"enabled": True}})
 
 
 @pytest.mark.parametrize("config", [
     {"warmup_batches": -1}, {"capture_batches": 0}, {"capture_batches": 1.5},
     {"warmup_batches": True}, {"enabled": "false"},
+    {"stop_after_capture": "true"},
 ])
 def test_invalid_config(config):
     with pytest.raises(ValueError, match="profiling"):
         TrainingProfiler(config)
+
+
+def test_capture_stop_is_propagated_to_nonprofiling_rank(events, monkeypatch):
+    import trainer as trainer_module
+
+    p = profiler(warmup_batches=0, capture_batches=1, stop_after_capture=True)
+    with p.batch():
+        assert not p.stop_requested
+    assert p.stop_requested
+    assert events[-1] == "stop"
+
+    contributed = []
+
+    def collective(stop, distributed):
+        assert distributed
+        contributed.append(stop.item())
+        return torch.tensor(1)  # Sum includes rank zero's request on both ranks.
+
+    monkeypatch.setattr(trainer_module, "reduce_sum", collective)
+    for local_stop in (p.stop_requested, False):
+        trainer = trainer_module.Trainer.__new__(trainer_module.Trainer)
+        trainer.device = torch.device("cpu")
+        trainer.distributed = True
+        trainer._stopped = local_stop
+        assert trainer._sync_stop_requested()
+        assert trainer._stopped
+    assert contributed == [1, 0]
 
 
 def test_regular_batch_transfer_is_inside_capture(events):
@@ -118,7 +150,10 @@ def test_regular_batch_transfer_is_inside_capture(events):
 
 @pytest.mark.parametrize("snapshots,expected_steps", [(False, 1), (True, 3)])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_trainer_capture_and_snapshot_updates(events, snapshots, expected_steps, enabled):
+@pytest.mark.parametrize("stop_after_capture", [False, True])
+def test_trainer_capture_and_snapshot_updates(
+    events, snapshots, expected_steps, enabled, stop_after_capture
+):
     from trainer import LpLoss, Trainer
     from stft.timing_utils import Timer
 
@@ -132,7 +167,10 @@ def test_trainer_capture_and_snapshot_updates(events, snapshots, expected_steps,
 
     trainer = Trainer.__new__(Trainer)
     trainer.device = torch.device("cpu")
-    trainer.profiler = profiler(enabled=enabled, warmup_batches=0, capture_batches=1)
+    trainer.profiler = profiler(
+        enabled=enabled, warmup_batches=0, capture_batches=1,
+        stop_after_capture=stop_after_capture,
+    )
     trainer.train_sampler = Mock()
     trainer.epoch = 0
     trainer.num_levels = trainer.num_in_states = trainer.cond_time = 1
@@ -144,7 +182,7 @@ def test_trainer_capture_and_snapshot_updates(events, snapshots, expected_steps,
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.01)
     trainer.myloss = LpLoss(size_average=False)
     trainer.timer = Timer(trainer.device)
-    trainer._sync_stop_requested = lambda: False
+    trainer._stopped = False
     snapshot = torch.ones(2, 4, 1, 2, 2)
     batch = snapshot if snapshots else (snapshot[:, :1], snapshot[:, 1])
 
@@ -160,11 +198,13 @@ def test_trainer_capture_and_snapshot_updates(events, snapshots, expected_steps,
 
     trainer.train_loader = Loader()
     trainer.train_epoch()
-    assert trainer.num_optimizer_steps == 100 + 2 * expected_steps
+    batch_count = 1 if enabled and stop_after_capture else 2
+    assert trainer.num_optimizer_steps == 100 + batch_count * expected_steps
+    assert trainer._stopped == (enabled and stop_after_capture)
     assert events.count("start") == events.count("stop") == int(enabled)
     for label in ("step", "forward", "loss", "zero_grad", "backward", "grad_clip", "optimizer_step"):
         assert events.count(("enter", f"train/{label}")) == expected_steps * int(enabled)
     assert events.count(("enter", "train/dataloader_next")) == int(enabled)
     assert events.count(("enter", "train/cpu_to_gpu")) == int(snapshots and enabled)
     # This constant-input relative-L2 problem has a gradient of -1 per update.
-    assert trainer.model.weight.item() == pytest.approx(0.5 + 0.01 * 2 * expected_steps)
+    assert trainer.model.weight.item() == pytest.approx(0.5 + 0.01 * batch_count * expected_steps)

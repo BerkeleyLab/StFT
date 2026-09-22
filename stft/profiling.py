@@ -23,18 +23,22 @@ class TrainingProfiler:
         enabled = config.get("enabled", False)
         if type(enabled) is not bool:
             raise ValueError("profiling.enabled must be a boolean")
+        self.stop_after_capture = config.get("stop_after_capture", False)
+        if type(self.stop_after_capture) is not bool:
+            raise ValueError("profiling.stop_after_capture must be a boolean")
         self.device = device
         self.enabled = enabled and device is not None and device.type == "cuda" and rank == 0
         self.batches = 0
         self.active = False
         self.finished = False
+        self.stop_requested = False
 
     def range(self, name):
         return torch.cuda.nvtx.range(name) if self.active else nullcontext()
 
     @contextmanager
     def batch(self):
-        """Enter before next(loader); exit after the batch's stop check."""
+        """Enter before next(loader); exit before the batch's stop check."""
         if self.enabled and not self.finished and self.batches == self.warmup_batches:
             torch.cuda.synchronize(self.device)
             torch.cuda.profiler.start()
@@ -49,6 +53,7 @@ class TrainingProfiler:
             self.batches += 1
             if self.active and self.batches >= self.warmup_batches + self.capture_batches:
                 self.close()
+                self.stop_requested = self.stop_after_capture
 
     def close(self):
         """Drain captured GPU work and stop once, including on early exit."""
