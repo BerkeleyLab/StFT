@@ -17,3 +17,4 @@ data/
 original-code/
 pytest-of*/
 notebooks/
+train.log
