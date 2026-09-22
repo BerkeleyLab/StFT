@@ -4,11 +4,11 @@
 #SBATCH -J stft-legacy
 #SBATCH -C gpu
 #SBATCH -q regular
-#SBATCH -t 8:00:00
-#SBATCH -N 4
+#SBATCH -t 24:00:00
+#SBATCH -N 1
 #SBATCH --signal=USR1@360
-#SBATCH --ntasks-per-node=4
-#SBATCH --gpus-per-node=4
+#SBATCH --ntasks-per-node=2
+#SBATCH --gpus-per-node=2
 #SBATCH --cpus-per-task=32
 #SBATCH --image=nersc/pytorch:25.06.01
 #SBATCH --module=gpu,nccl-plugin
@@ -25,4 +25,4 @@ export MASTER_PORT="${MASTER_PORT:-$((10000 + SLURM_JOB_ID % 50000))}"
 
 srun --cpu-bind=cores shifter bash -c \
     'unset NCCL_CROSS_NIC; exec python "$@"' bash \
-    /pscratch/sd/a/atrupe/StFT/train.py --config-name legacy
+    /pscratch/sd/a/atrupe/StFT/train.py --config-name compare_ddp
