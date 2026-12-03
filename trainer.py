@@ -216,6 +216,7 @@ class Trainer:
                 self.wandb_run_id = run_id
                 self._wandb_run = wandb.init(
                     project="stft",
+                    name=self.config.get("wandb_name") or self.save_path.name,
                     config=self.config,
                     id=run_id,
                     resume="allow",
