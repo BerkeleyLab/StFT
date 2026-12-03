@@ -538,10 +538,10 @@ class Trainer:
             x = snapshot[:, i : i + self.cond_time]
             y = snapshot[:, i + self.cond_time]
             self.train_batch(x, y)
-            with self.profiler.range("train/stop_check"):
-                stop_requested = self._sync_stop_requested()
-            if stop_requested:
-                break
+            # with self.profiler.range("train/stop_check"):
+            #     stop_requested = self._sync_stop_requested()
+            # if stop_requested:
+            #     break
 
     def evaluate(self, loader):
         num_examples = 0
@@ -768,5 +768,3 @@ class Trainer:
             x = snapshot[:, i : i + self.cond_time]
             y = snapshot[:, i + self.cond_time]
             self.train_batch(x, y)
-            if self._sync_stop_requested():
-                break
