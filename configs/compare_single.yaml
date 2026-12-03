@@ -17,7 +17,7 @@ modes:
 dim: 512
 num_heads: 1
 lr: 1.0e-4
-max_epochs: 100
+max_epochs: 11
 batchsize: 16
 seed: 42
 cond_time: 5
@@ -26,7 +26,7 @@ act: gelu
 
 save_path: /pscratch/sd/a/atrupe/StFT/experiments/compare_single
 save_every_n: 5
-validate_every_n: 10
+validate_every_n: 2
 
 condition_blocks: true
 use_snapshots: true

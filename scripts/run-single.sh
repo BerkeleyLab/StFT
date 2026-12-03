@@ -4,7 +4,7 @@
 #SBATCH -J stft-single
 #SBATCH -C gpu
 #SBATCH -q shared
-#SBATCH -t 24:00:00
+#SBATCH -t 30:00:00
 #SBATCH -n 1
 #SBATCH --gpus-per-task=1
 #SBATCH --image=nersc/pytorch:25.06.01
