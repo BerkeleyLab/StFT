@@ -14,7 +14,9 @@ docs/
 slurm/
 wandb/
 data/
+profiles/
 original-code/
 pytest-of*/
 notebooks/
 train.log
+PROJECT_STATE.md

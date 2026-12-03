@@ -10,11 +10,11 @@
 #SBATCH --image=nersc/pytorch:25.06.01
 #SBATCH --module=gpu,nccl-plugin
 
-#SBATCH -o ./slurm/slurm-%j.out
-#SBATCH -e ./slurm/slurm-%j.err
+#SBATCH -o /pscratch/sd/a/atrupe/StFT/slurm/stft-single-%j.out
+#SBATCH -e /pscratch/sd/a/atrupe/StFT/slurm/stft-single-%j.err
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=adamrupe@lbl.gov
 
 set -euo pipefail
 
-srun --cpu-bind=cores shifter python train.py --config-name compare_single
+srun --cpu-bind=cores shifter python /pscratch/sd/a/atrupe/StFT/train.py --config-name compare_single

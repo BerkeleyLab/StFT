@@ -4,8 +4,8 @@
 #SBATCH -J stft-profiling
 #SBATCH -C gpu
 #SBATCH -q regular
-#SBATCH -t 24:00:00
-#SBATCH -N 8
+#SBATCH -t 0:10:00
+#SBATCH -N 256
 #SBATCH --signal=USR1@360
 #SBATCH --ntasks-per-node=4
 #SBATCH --gpus-per-node=4
@@ -21,11 +21,11 @@ export OMP_NUM_THREADS=8
 export MASTER_ADDR="$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)"
 export MASTER_PORT="${MASTER_PORT:-$((10000 + SLURM_JOB_ID % 50000))}"
 
-# export WANDB_MODE="disabled"
+export WANDB_MODE="disabled"
 
 # One report per job attempt, written to scratch. nsys must be available
 # inside the Shifter image used by the worker.
-export PROFILE_OUTPUT="${PROFILE_OUTPUT:-${SCRATCH}/stft-profiles/job-${SLURM_JOB_ID}-restart-${SLURM_RESTART_COUNT:-0}-rank0}"
+export PROFILE_OUTPUT="${PROFILE_OUTPUT:-${SCRATCH}/StFT/profiles/job-256-${SLURM_JOB_ID}}"
 mkdir -p "$(dirname "$PROFILE_OUTPUT")" || exit 1
 
 # Extra arguments are Hydra overrides, e.g. ++profiling.stop_after_capture=true.
@@ -37,4 +37,4 @@ srun --cpu-bind=cores shifter bash -c '
             --output="$PROFILE_OUTPUT" python "$@"
     fi
     exec python "$@"
-' bash /pscratch/sd/a/atrupe/StFT/train.py --config-name profile_ddp 
+' bash /pscratch/sd/a/atrupe/StFT/train.py --config-name profile-ddp "$@"
