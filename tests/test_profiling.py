@@ -24,6 +24,19 @@ def events(monkeypatch):
             calls.append(("exit", name))
 
     monkeypatch.setattr(torch.cuda.nvtx, "range", nvtx_range)
+
+    names = {}
+
+    def range_start(name):
+        range_id = len(names)
+        names[range_id] = name
+        calls.append(("start", name))
+        return range_id
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range_start", range_start)
+    monkeypatch.setattr(
+        torch.cuda.nvtx, "range_end", lambda range_id: calls.append(("end", names[range_id]))
+    )
     return calls
 
 
@@ -208,3 +221,117 @@ def test_trainer_capture_and_snapshot_updates(
     assert events.count(("enter", "train/cpu_to_gpu")) == int(snapshots and enabled)
     # This constant-input relative-L2 problem has a gradient of -1 per update.
     assert trainer.model.weight.item() == pytest.approx(0.5 + 0.01 * batch_count * expected_steps)
+
+
+LEVEL_MODULES = ("patchify", "spectral", "spatial", "block", "unpatchify")
+
+
+def tiny_stft():
+    from stft.model import StFT
+
+    torch.manual_seed(0)
+    return StFT(
+        cond_time=2, num_vars=3, patch_sizes=((8, 8), (4, 4)), overlaps=((1, 1), (1, 1)),
+        in_channels=6, out_channels=1, modes=((3, 3), (3, 3)), img_size=(16, 16),
+        lift_channel=8, dim=16, vit_depth=(1, 1), num_heads=2, mlp_dim=16,
+    )
+
+
+def tiny_inputs():
+    torch.manual_seed(1)
+    return torch.randn(2, 2, 1, 16, 16), torch.rand(2, 16, 16)
+
+
+def ranges(events, kind):
+    return [e for e in events if isinstance(e, tuple) and e[0] in ("start", "end")
+            and e[1].startswith(kind)]
+
+
+def assert_balanced(events):
+    open_ranges = []
+    for kind, name in ranges(events, ""):
+        if kind == "start":
+            open_ranges.append(name)
+        else:
+            assert open_ranges.pop() == name  # properly nested
+    assert open_ranges == []
+
+
+def test_module_ranges_cover_forward_and_backward(events):
+    model = tiny_stft()
+    p = profiler(warmup_batches=0, capture_batches=1)
+    p.attach_model(model)
+    x, grid = tiny_inputs()
+    with p.batch():
+        outputs = model(x, grid)
+        backward_at = len(events)
+        sum(out.sum() for out in outputs).backward()
+    forward, backward = events[:backward_at], events[backward_at:]
+    assert_balanced(forward)
+    assert_balanced(backward)
+    for level in (0, 1):
+        for name in LEVEL_MODULES:
+            assert forward.count(("start", f"fwd/L{level}/{name}")) == 1
+            # Patchify input never requires grad, so it has no backward work.
+            assert backward.count(("start", f"bwd/L{level}/{name}")) == int(name != "patchify")
+    # Backward visits levels in reverse; each block's paths are nested in it.
+    starts = [name for kind, name in ranges(backward, "bwd/") if kind == "start"]
+    assert starts == [
+        "bwd/L1/unpatchify", "bwd/L1/block", "bwd/L1/spectral", "bwd/L1/spatial",
+        "bwd/L0/unpatchify", "bwd/L0/block", "bwd/L0/spectral", "bwd/L0/spatial",
+    ]
+
+
+def test_module_hooks_removed_after_capture(events):
+    model = tiny_stft()
+    p = profiler(warmup_batches=0, capture_batches=1)
+    p.attach_model(model)
+    x, grid = tiny_inputs()
+    with p.batch():
+        sum(out.sum() for out in model(x, grid)).backward()
+    events.clear()
+    sum(out.sum() for out in model(x, grid)).backward()
+    assert events == []
+    for module in model.modules():
+        assert not module._forward_pre_hooks and not module._forward_hooks
+    for param in model.parameters():
+        assert not param._post_accumulate_grad_hooks
+
+
+def test_module_ranges_no_grad_forward(events):
+    model = tiny_stft()
+    p = profiler(warmup_batches=0, capture_batches=1)
+    p.attach_model(model)
+    x, grid = tiny_inputs()
+    with p.batch(), torch.no_grad():
+        model(x, grid)
+    assert_balanced(events)
+    assert ranges(events, "bwd/") == []
+    assert len(ranges(events, "fwd/")) == 2 * 2 * len(LEVEL_MODULES)
+
+
+def test_module_ranges_inactive_outside_window(events):
+    model = tiny_stft()
+    p = profiler(warmup_batches=1, capture_batches=1)
+    p.attach_model(model)
+    x, grid = tiny_inputs()
+    with p.batch():  # warmup
+        sum(out.sum() for out in model(x, grid)).backward()
+    assert ranges(events, "") == []
+
+
+@pytest.mark.parametrize("enabled,device,rank", [
+    (False, "cuda:0", 0), (True, "cuda:0", 1), (True, "cpu", 0),
+])
+def test_attach_model_noop_when_disabled(enabled, device, rank):
+    model = tiny_stft()
+    p = TrainingProfiler({"enabled": enabled}, device=torch.device(device), rank=rank)
+    p.attach_model(model)
+    assert all(not m._forward_pre_hooks for m in model.modules())
+
+
+def test_attach_model_ignores_other_models():
+    p = profiler()
+    model = torch.nn.Linear(2, 2)
+    p.attach_model(model)
+    assert not model._forward_pre_hooks

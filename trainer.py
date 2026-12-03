@@ -341,6 +341,7 @@ class Trainer:
         self.grid = get_grid(self.img_size[0], self.img_size[1]).to(self.device)
         self.myloss = LpLoss(size_average=False)
         raw_model = self._build_raw_model(dim=self.dim).to(self.device)
+        self.profiler.attach_model(raw_model)
         self.optimizer = torch.optim.AdamW(raw_model.parameters(), lr=self.lr)
         if self.distributed:
             if self.device.type == "cuda":
