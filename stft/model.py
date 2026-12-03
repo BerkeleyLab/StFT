@@ -206,6 +206,62 @@ class StFTBlock(nn.Module):
         return self.spatial(x) + self.spectral(x)
 
 
+class Patchify(nn.Module):
+    """Pad and split a field into (possibly overlapping) patches for one level."""
+
+    def __init__(self, patch_size, overlap):
+        super().__init__()
+        self.patch_size = tuple(patch_size)
+        self.overlap = tuple(overlap)
+
+    def forward(self, x):
+        p1, p2 = self.patch_size
+        overlap_h, overlap_w = self.overlap
+        step_h = p1 - overlap_h
+        step_w = p2 - overlap_w
+
+        pad_h = (step_h - (x.shape[2] - p1) % step_h) % step_h
+        pad_w = (step_w - (x.shape[3] - p2) % step_w) % step_w
+        padding = (pad_w // 2, pad_w - pad_w // 2, pad_h // 2, pad_h - pad_h // 2)
+
+        x = F.pad(x, padding, mode="constant", value=0)
+        _, _, H_pad, W_pad = x.shape
+        h = (H_pad - p1) // step_h + 1
+        w = (W_pad - p2) // step_w + 1
+
+        patches = x.unfold(2, p1, step_h).unfold(3, p2, step_w)
+        patches = rearrange(patches, "n c h w ph pw -> n (h w) c ph pw")
+        return patches, (p1, p2, step_h, step_w, padding, H_pad, W_pad, h, w)
+
+
+class Unpatchify(nn.Module):
+    """Fold patches back into a field, averaging overlapping pixels."""
+
+    def forward(self, patches, restore_params):
+        p1, p2, step_h, step_w, padding, H_pad, W_pad, h, w = restore_params
+
+        patches = rearrange(patches, "n (h w) c ph pw -> n c h w ph pw", h=h, w=w)
+        output = F.fold(
+            rearrange(patches, "n c h w ph pw -> n (c ph pw) (h w)"),
+            output_size=(H_pad, W_pad),
+            kernel_size=(p1, p2),
+            stride=(step_h, step_w),
+        )
+        overlap_count = F.fold(
+            rearrange(
+                torch.ones_like(patches), "n c h w ph pw -> n (c ph pw) (h w)"
+            ),
+            output_size=(H_pad, W_pad),
+            kernel_size=(p1, p2),
+            stride=(step_h, step_w),
+        )
+        output = output / overlap_count
+        output = output[
+            :, :, padding[2] : H_pad - padding[3], padding[0] : W_pad - padding[1]
+        ]
+        return output
+
+
 class StFT(nn.Module):
     def __init__(
         self,
@@ -266,51 +322,11 @@ class StFT(nn.Module):
                 )
             )
         self.blocks = nn.ModuleList(blocks)
-
-    @staticmethod
-    def _patchify(x, patch_size, overlap):
-        p1, p2 = patch_size
-        overlap_h, overlap_w = overlap
-        step_h = p1 - overlap_h
-        step_w = p2 - overlap_w
-
-        pad_h = (step_h - (x.shape[2] - p1) % step_h) % step_h
-        pad_w = (step_w - (x.shape[3] - p2) % step_w) % step_w
-        padding = (pad_w // 2, pad_w - pad_w // 2, pad_h // 2, pad_h - pad_h // 2)
-
-        x = F.pad(x, padding, mode="constant", value=0)
-        _, _, H_pad, W_pad = x.shape
-        h = (H_pad - p1) // step_h + 1
-        w = (W_pad - p2) // step_w + 1
-
-        patches = x.unfold(2, p1, step_h).unfold(3, p2, step_w)
-        patches = rearrange(patches, "n c h w ph pw -> n (h w) c ph pw")
-        return patches, (p1, p2, step_h, step_w, padding, H_pad, W_pad, h, w)
-
-    @staticmethod
-    def _unpatchify(patches, restore_params):
-        p1, p2, step_h, step_w, padding, H_pad, W_pad, h, w = restore_params
-
-        patches = rearrange(patches, "n (h w) c ph pw -> n c h w ph pw", h=h, w=w)
-        output = F.fold(
-            rearrange(patches, "n c h w ph pw -> n (c ph pw) (h w)"),
-            output_size=(H_pad, W_pad),
-            kernel_size=(p1, p2),
-            stride=(step_h, step_w),
+        # Parameter-free, so they add no state_dict keys.
+        self.patchify = nn.ModuleList(
+            Patchify(patch_size, overlap) for patch_size, overlap in zip(patch_sizes, overlaps)
         )
-        overlap_count = F.fold(
-            rearrange(
-                torch.ones_like(patches), "n c h w ph pw -> n (c ph pw) (h w)"
-            ),
-            output_size=(H_pad, W_pad),
-            kernel_size=(p1, p2),
-            stride=(step_h, step_w),
-        )
-        output = output / overlap_count
-        output = output[
-            :, :, padding[2] : H_pad - padding[3], padding[0] : W_pad - padding[1]
-        ]
-        return output
+        self.unpatchify = nn.ModuleList(Unpatchify() for _ in patch_sizes)
 
     def forward(self, x, grid):
         grid_dup = grid.unsqueeze(0).expand(x.shape[0], x.shape[1], -1, -1, -1)
@@ -320,12 +336,8 @@ class StFT(nn.Module):
         layer_outputs = []
         for depth, block in enumerate(self.blocks):
             inputs = torch.cat((x, layer_outputs[-1].detach().clone()), dim=1) if (depth != 0 and self.condition) else x
-            patches, restore_params = self._patchify(
-                inputs,
-                self.patch_sizes[depth],
-                self.overlaps[depth],
-            )
+            patches, restore_params = self.patchify[depth](inputs)
             output = block(patches)
-            layer_outputs.append(self._unpatchify(output, restore_params))
+            layer_outputs.append(self.unpatchify[depth](output, restore_params))
 
         return layer_outputs
